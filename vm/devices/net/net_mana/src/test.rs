@@ -9,7 +9,6 @@ use crate::ManaTestConfiguration;
 use crate::QueueStats;
 use async_trait::async_trait;
 use chipset_device::mmio::ExternallyManagedMmioIntercepts;
-use futures::FutureExt;
 use gdma::VportConfig;
 use gdma_defs::bnic::ManaQueryDeviceCfgResp;
 use inspect::InspectMut;
@@ -1592,7 +1591,10 @@ async fn test_endpoint_stop_drains_stats(driver: DefaultDriver) {
         .with_timeout(Duration::from_millis(200))
         .until_cancelled(endpoint.stop())
         .await;
-    assert!(matches!(result, Err(CancelReason::DeadlineExceeded)));
+    assert!(
+        matches!(result, Err(CancelReason::DeadlineExceeded)),
+        "stop must wait for held stats tasks, got {result:?}"
+    );
     // The endpoint should retain its tasks if stop is cancelled.
     assert_eq!(endpoint.stats_tasks.len(), 3);
 
@@ -1601,13 +1603,21 @@ async fn test_endpoint_stop_drains_stats(driver: DefaultDriver) {
         .map(|mut tasks| driver.spawn("held mana stats runner", async move { tasks.run().await }))
         .collect();
 
+    // Resolving the inspections so the next cancellation tests only the held task.
+    for inspection in &mut inspections {
+        inspection.resolve().await;
+    }
+
     // Even after both observed inspections finish, stop must still wait for
     // the task whose inspection consumer was dropped.
     let result = CancelContext::new()
         .with_timeout(Duration::from_millis(200))
         .until_cancelled(endpoint.stop())
         .await;
-    assert!(matches!(result, Err(CancelReason::DeadlineExceeded)));
+    assert!(
+        matches!(result, Err(CancelReason::DeadlineExceeded)),
+        "stop must wait for the abandoned inspection's task, got {result:?}"
+    );
     assert_eq!(endpoint.stats_tasks.len(), 1);
 
     let _abandoned_runner = driver.spawn("abandoned mana stats runner", async move {
@@ -1616,11 +1626,7 @@ async fn test_endpoint_stop_drains_stats(driver: DefaultDriver) {
     endpoint.stop().await;
     assert!(endpoint.stats_tasks.is_empty());
 
-    for mut inspection in inspections {
-        inspection
-            .resolve()
-            .now_or_never()
-            .expect("stats response must be available when stop returns");
+    for inspection in inspections {
         let inspect::Node::Value(value) = inspection.results() else {
             panic!("stats task must finish, not be cancelled");
         };
